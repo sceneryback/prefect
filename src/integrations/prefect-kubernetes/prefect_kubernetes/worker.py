@@ -107,6 +107,7 @@ from __future__ import annotations
 import base64
 import enum
 import json
+import re
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -166,6 +167,11 @@ from prefect.workers.base import (
     BaseWorker,
     BaseWorkerResult,
 )
+from prefect_kubernetes._resource import (
+    _discover_resource,
+    _parse_manifest,
+    _render_manifest,
+)
 from prefect_kubernetes.credentials import KubernetesClusterConfig
 from prefect_kubernetes.observer import start_observer, stop_observer
 from prefect_kubernetes.settings import KubernetesSettings
@@ -180,6 +186,7 @@ from prefect_kubernetes.utilities import (
 if TYPE_CHECKING:
     from uuid import UUID
 
+    from prefect.client.orchestration import PrefectClient
     from prefect.client.schemas.objects import FlowRun, WorkPool
     from prefect.client.schemas.responses import DeploymentResponse
 
@@ -349,6 +356,8 @@ class KubernetesWorkerJobConfiguration(BaseJobConfiguration):
             "this job configuration."
         ),
     )
+    resource_manifest: str | dict[str, Any] | None = None
+    resource_variables: dict[str, Any] = Field(default_factory=dict)
     namespace: str = Field(default="default")
     job_manifest: dict[str, Any] = Field(
         json_schema_extra=dict(template=_get_default_job_manifest_template())
@@ -363,6 +372,26 @@ class KubernetesWorkerJobConfiguration(BaseJobConfiguration):
 
     # internal-use only
     _api_dns_name: str | None = None  # Replaces 'localhost' in API URL
+
+    @classmethod
+    async def from_template_and_values(
+        cls,
+        base_job_template: dict[str, Any],
+        values: dict[str, Any],
+        client: PrefectClient | None = None,
+    ) -> Self:
+        """Do not silently submit a regular Job when a pool predates resource manifests."""
+        configuration = await super().from_template_and_values(
+            base_job_template=base_job_template, values=values, client=client
+        )
+        if (
+            values.get("resource_manifest") is not None
+            and configuration.resource_manifest is None
+        ):
+            raise ValueError(
+                "Update the work pool base job template to expose resource_manifest"
+            )
+        return configuration
 
     @model_validator(mode="after")
     def _validate_job_manifest(self) -> Self:
@@ -523,7 +552,8 @@ class KubernetesWorkerJobConfiguration(BaseJobConfiguration):
 
         # After the restore, so a `valueFrom` behavior is visible here instead of
         # being appended back on top of what we set.
-        self._configure_eviction_handling()
+        if self.resource_manifest is None:
+            self._configure_eviction_handling()
 
         self._populate_env_in_manifest()
         self._slugify_labels()
@@ -784,6 +814,14 @@ class KubernetesWorkerVariables(BaseVariables):
         default_factory=dict,
         description="Annotations applied to Kubernetes jobs and pods created by the worker.",
     )
+    resource_manifest: str | dict[str, Any] | None = Field(
+        default=None,
+        description="A single namespaced workload as YAML or a mapping. Requires worker opt-in.",
+    )
+    resource_variables: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Values for {{ variables.* }} placeholders in resource_manifest.",
+    )
     namespace: str = Field(
         default="default", description="The Kubernetes namespace to create jobs within."
     )
@@ -930,50 +968,61 @@ class KubernetesWorker(
             flow_run: The flow run to execute
             configuration: The configuration to use when executing the flow run
         """
-        logger = self.get_flow_run_logger(flow_run)
-        async with self._get_configured_kubernetes_client(configuration) as client:
-            logger.info("Creating Kubernetes job...")
-
-            await self._create_job(configuration, client)
+        await self.run(flow_run, configuration)
 
     async def run(
         self,
-        flow_run: "FlowRun",
+        flow_run: FlowRun,
         configuration: KubernetesWorkerJobConfiguration,
         task_status: anyio.abc.TaskStatus[int] | None = None,
     ) -> KubernetesWorkerResult:
-        """
-        Executes a flow run within a Kubernetes Job and waits for the flow run
-        to complete.
-
-        Args:
-            flow_run: The flow run to execute
-            configuration: The configuration to use when executing the flow run.
-            task_status: The task status object for the current flow run. If provided,
-                the task will be marked as started.
-
-        Returns:
-            KubernetesWorkerResult: A result object containing information about the
-                final state of the flow run
-        """
+        """Submit infrastructure and report its identifier without waiting for completion."""
         logger = self.get_flow_run_logger(flow_run)
         async with self._get_configured_kubernetes_client(configuration) as client:
-            logger.info("Creating Kubernetes job...")
+            if configuration.resource_manifest is None:
+                logger.info("Creating Kubernetes job...")
+                job = await self._create_job(configuration, client)
+                logger.info(
+                    "Kubernetes job '%s' created in namespace '%s'",
+                    job.metadata.name,
+                    job.metadata.namespace,
+                )
+                pid = f"{job.metadata.namespace}:{job.metadata.name}"
+            else:
+                pid = await self._create_resource(configuration, client)
+                logger.info("Created Kubernetes resource %s", pid)
 
-            job = await self._create_job(configuration, client)
-
-            assert job, "Job should be created"
-            logger.info(
-                "Kubernetes job '%s' created in namespace '%s'",
-                job.metadata.name,
-                job.metadata.namespace,
-            )
-            pid = f"{job.metadata.namespace}:{job.metadata.name}"
-            # Indicate that the job has started
             if task_status is not None:
                 task_status.started(pid)
-
             return KubernetesWorkerResult(identifier=pid, status_code=0)
+
+    async def _create_resource(
+        self, configuration: KubernetesWorkerJobConfiguration, client: ApiClient
+    ) -> str:
+        """Submit one operator-allowed workload and record its identity for cancellation."""
+        assert configuration.resource_manifest is not None
+        settings = KubernetesSettings()
+        if settings.worker.store_env_as_secret or configuration.registry_credentials:
+            raise ValueError(
+                "resource_manifest does not support store_env_as_secret or "
+                "registry_credentials. Reference existing Kubernetes Secrets instead."
+            )
+        manifest = _parse_manifest(configuration.resource_manifest)
+        api_version, kind = manifest["apiVersion"], manifest["kind"]
+        namespace = configuration.namespace
+        resource = await _discover_resource(
+            client, api_version, kind, namespace, settings.worker.allowed_resource_types
+        )
+        await self._configure_api_secrets(configuration, client, settings)
+        body = _render_manifest(manifest, configuration)
+        try:
+            created = await resource.create(namespace=namespace, body=body)
+        except ApiException as exc:
+            # Admission errors can include parts of the submitted manifest.
+            raise InfrastructureError(
+                f"Unable to create {kind} in {namespace!r} (HTTP {exc.status})."
+            ) from None
+        return f"resource:{api_version}:{kind}:{namespace}:{created.metadata.name}:{created.metadata.uid}"
 
     async def teardown(self, *exc_info: Any):
         await super().teardown(*exc_info)
@@ -1002,10 +1051,10 @@ class KubernetesWorker(
         grace_seconds: int = 30,
     ) -> None:
         """
-        Kill a Kubernetes job by deleting it.
+        Delete the workload identified at submission time.
 
         Args:
-            infrastructure_pid: The infrastructure identifier in format "namespace:job_name".
+            infrastructure_pid: The native Job or dynamic resource identifier.
             configuration: The job configuration used to connect to the cluster.
             grace_seconds: Time to allow for graceful shutdown before force killing.
 
@@ -1013,8 +1062,38 @@ class KubernetesWorker(
             InfrastructureNotFound: If the job doesn't exist.
             InfrastructureNotAvailable: If unable to connect to the cluster.
         """
-        # Parse infrastructure_pid (format: "namespace:job_name")
         parts = infrastructure_pid.split(":")
+        if len(parts) == 6 and parts[0] == "resource":
+            # Use the original type and UID even if the deployment has since changed.
+            _, api_version, kind, namespace, name, uid = parts
+            if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name) or not uid:
+                raise ValueError("Invalid infrastructure_pid format for resource")
+            async with self._get_configured_kubernetes_client(configuration) as client:
+                resource = await _discover_resource(
+                    client,
+                    api_version,
+                    kind,
+                    namespace,
+                    KubernetesSettings().worker.allowed_resource_types,
+                )
+                try:
+                    await resource.delete(
+                        name=name,
+                        namespace=namespace,
+                        body={
+                            "propagationPolicy": "Foreground",
+                            "gracePeriodSeconds": grace_seconds,
+                            "preconditions": {"uid": uid},
+                        },
+                    )
+                except ApiException as exc:
+                    if exc.status == 404:
+                        raise InfrastructureNotFound(
+                            f"{kind} {name!r} not found in namespace {namespace!r}"
+                        ) from exc
+                    raise
+            return
+
         if len(parts) != 2:
             raise ValueError(
                 f"Invalid infrastructure_pid format: {infrastructure_pid!r}. "
@@ -1133,13 +1212,13 @@ class KubernetesWorker(
                 "env"
             ] = manifest_env
 
-    async def _create_job(
-        self, configuration: KubernetesWorkerJobConfiguration, client: "ApiClient"
-    ) -> "V1Job":
-        """
-        Creates a Kubernetes job from a job manifest.
-        """
-        settings = KubernetesSettings()
+    async def _configure_api_secrets(
+        self,
+        configuration: KubernetesWorkerJobConfiguration,
+        client: ApiClient,
+        settings: KubernetesSettings,
+    ) -> None:
+        """Apply API credential Secret references before rendering the workload."""
         if settings.worker.api_key_secret_name:
             await self._replace_api_key_with_secret(
                 configuration=configuration,
@@ -1172,6 +1251,15 @@ class KubernetesWorker(
                     "provide the secret name and key with the `PREFECT_INTEGRATIONS_KUBERNETES_WORKER_API_AUTH_STRING_SECRET_NAME` "
                     "and `PREFECT_INTEGRATIONS_KUBERNETES_WORKER_API_AUTH_STRING_SECRET_KEY` environment variables."
                 )
+
+    async def _create_job(
+        self, configuration: KubernetesWorkerJobConfiguration, client: ApiClient
+    ) -> V1Job:
+        """
+        Creates a Kubernetes job from a job manifest.
+        """
+        settings = KubernetesSettings()
+        await self._configure_api_secrets(configuration, client, settings)
 
         # Secrets created for this job only, owned by the Job once it exists.
         job_secret_names: list[str] = []

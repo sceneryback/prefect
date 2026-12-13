@@ -111,6 +111,14 @@ class KubernetesWorkerCreateJobRetrySettings(PrefectBaseSettings):
 class KubernetesWorkerSettings(PrefectBaseSettings):
     model_config = build_settings_config(("integrations", "kubernetes", "worker"))
 
+    allowed_resource_types: set[str] = Field(
+        default_factory=set,
+        description=(
+            "Exact apiVersion/kind pairs allowed for resource_manifest submissions. "
+            "Empty by default. This does not restrict ordinary worker Jobs."
+        ),
+    )
+
     api_key_secret_name: str | None = Field(
         default=None,
         description="The name of the secret the worker's API key is stored in.",
