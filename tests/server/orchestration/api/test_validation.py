@@ -10,13 +10,16 @@ from prefect.server.api.validation import (
     validate_job_variable_defaults_for_work_pool,
     validate_job_variables_for_deployment,
     validate_job_variables_for_deployment_flow_run,
+    validate_job_variables_for_run_deployment_action,
 )
 from prefect.server.database.orm_models import ORMDeployment, ORMFlow, ORMWorkPool
+from prefect.server.events.actions import RunDeployment
 from prefect.server.schemas.actions import (
     DeploymentCreate,
     DeploymentFlowRunCreate,
     DeploymentUpdate,
 )
+from prefect.utilities.schema_tools import ValidationError
 
 pytestmark = pytest.mark.clear_db
 
@@ -751,3 +754,149 @@ class TestDeploymentFlowRunJobVariablesValidation:
                 state=schemas.states.Scheduled().to_state_create()
             ),
         )
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {"strategy": "unknown"},
+        {"strategy": "merge_by_key"},
+        {"strategy": "deep_merge"},
+        {"strategy": "merge_by_key", "key": "missing"},
+    ],
+)
+@pytest.mark.parametrize(
+    "action", [schemas.actions.WorkPoolCreate, schemas.actions.WorkPoolUpdate]
+)
+def test_work_pool_rejects_invalid_merge_policy(
+    policy: dict[str, str],
+    action: type[schemas.actions.WorkPoolCreate] | type[schemas.actions.WorkPoolUpdate],
+):
+    template = {
+        "job_configuration": {"volumes": "{{ volumes }}"},
+        "variables": {
+            "properties": {
+                "volumes": {
+                    "type": "array",
+                    "default": [{"name": "shared"}],
+                    "x-prefect-merge": policy,
+                }
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="volumes"):
+        action.model_validate(
+            {"name": "demo", "base_job_template": template}
+            if action is schemas.actions.WorkPoolCreate
+            else {"base_job_template": template}
+        )
+
+
+async def test_validate_merged_job_variables(session: AsyncSession, flow: ORMFlow):
+    template = {
+        "job_configuration": {"volumes": "{{ volumes }}"},
+        "variables": {
+            "properties": {
+                "volumes": {
+                    "type": "array",
+                    "maxItems": 2,
+                    "default": [{"name": "shared"}],
+                    "x-prefect-merge": {"strategy": "merge_by_key", "key": "name"},
+                }
+            }
+        },
+    }
+    pool = await create_work_pool(session, template)
+    deployment = await create_deployment_with_work_pool(
+        session, flow, pool, job_variables={"volumes": [{"name": "data"}]}
+    )
+    for name in ("shared", "data"):
+        await validate_job_variables_for_deployment_flow_run(
+            session,
+            deployment,
+            DeploymentFlowRunCreate(job_variables={"volumes": [{"name": name}]}),
+        )
+    for item in ({"name": "logs"}, {"missing": "key"}):
+        with pytest.raises(HTTPException) as error:
+            await validate_job_variables_for_deployment_flow_run(
+                session,
+                deployment,
+                DeploymentFlowRunCreate(job_variables={"volumes": [item]}),
+            )
+        assert error.value.status_code == 422
+        assert "volumes" in error.value.detail
+
+    with pytest.raises(ValidationError, match="volumes"):
+        await validate_job_variables_for_run_deployment_action(
+            session,
+            RunDeployment(
+                deployment_id=deployment.id,
+                job_variables={"volumes": [{"name": "logs"}]},
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "policy", [{"strategy": "invalid"}, {"strategy": "merge_by_key"}]
+)
+def test_invalid_nested_policy_without_default(policy: dict[str, str]):
+    template = {
+        "job_configuration": {"tasks": "{{ tasks }}"},
+        "variables": {
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "items": {"properties": {"env": {"x-prefect-merge": policy}}},
+                }
+            }
+        },
+    }
+    with pytest.raises(ValueError, match=r"tasks\[\]\.env"):
+        schemas.actions.WorkPoolUpdate(base_job_template=template)
+
+
+async def test_validate_nested_keyed_variables(session: AsyncSession, flow: ORMFlow):
+    template = {
+        "job_configuration": {"containers": "{{ containers }}"},
+        "variables": {
+            "properties": {
+                "containers": {
+                    "type": "array",
+                    "default": [{"name": "main", "env": [{"name": "POOL"}]}],
+                    "x-prefect-merge": {"strategy": "merge_by_key", "key": "name"},
+                    "items": {
+                        "type": "object",
+                        "x-prefect-merge": {"strategy": "deep_merge"},
+                        "properties": {
+                            "env": {
+                                "type": "array",
+                                "maxItems": 1,
+                                "x-prefect-merge": {
+                                    "strategy": "merge_by_key",
+                                    "key": "name",
+                                },
+                            }
+                        },
+                    },
+                }
+            }
+        },
+    }
+    pool = await create_work_pool(session, template)
+    deployment = await create_deployment_with_work_pool(session, flow, pool)
+
+    for name, env in [
+        ("main", [{"name": "EXTRA"}]),
+        ("sidecar", [{"name": "X"}, {"name": "X"}]),
+        ("sidecar", [{"value": "missing key"}]),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            await validate_job_variables_for_deployment_flow_run(
+                session,
+                deployment,
+                DeploymentFlowRunCreate(
+                    job_variables={"containers": [{"name": name, "env": env}]}
+                ),
+            )
+        assert error.value.status_code == 422
+        assert "containers[0].env" in error.value.detail

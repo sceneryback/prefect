@@ -195,6 +195,140 @@ Set CPU and memory resource constraints:
 }
 ```
 
+## Merge job variables across deployments and flow runs
+
+To keep a shared volume when a deployment adds its own storage, set `x-prefect-merge` on
+the variable in `variables.properties`. The worker combines the work pool default,
+deployment value, and flow run value in that order. Variables with no policies anywhere
+in their inline schema keep their existing behavior, including the special handling of `env`.
+
+| Strategy | Behavior |
+| --- | --- |
+| `replace` | Use the last supplied value. |
+| `deep_merge` | Merge nested objects recursively. Arrays and scalars are replaced unless a child policy specifies otherwise. |
+| `append` | Append array items in order, retaining duplicates. |
+| `merge_by_key` | Match objects in place and append new ones. Set `key` to a field with a nonempty string value unique within each layer. |
+
+For both array strategies, omit the variable to inherit the current list or pass `[]`
+to clear it. Later layers can add items to the cleared list. By default, a matching
+key replaces the entire object so that changing a volume from `emptyDir` to a PVC
+removes `emptyDir`.
+
+### Merge fields inside matching array items
+
+Use `merge_by_key` on the array and `deep_merge` on its `items` to update only
+some fields of a matching object. For example, add this property to
+`variables.properties` and set `job_configuration.job_manifest.spec.template.spec.initContainers`
+to `"{{ init_containers }}"`.
+
+```json
+{
+  "init_containers": {
+    "type": "array",
+    "x-prefect-merge": {"strategy": "merge_by_key", "key": "name"},
+    "items": {
+      "type": "object",
+      "x-prefect-merge": {"strategy": "deep_merge"},
+      "properties": {
+        "env": {
+          "type": "array",
+          "x-prefect-merge": {"strategy": "merge_by_key", "key": "name"}
+        }
+      }
+    },
+    "default": [
+      {
+        "name": "prepare",
+        "image": "busybox:1.37",
+        "command": ["sh", "-c", "echo $REGION $DATASET"],
+        "env": [{"name": "REGION", "value": "west"}]
+      }
+    ]
+  }
+}
+```
+
+Supply only the environment variable you want to add.
+
+```python
+job_variables = {
+    "init_containers": [
+        {"name": "prepare", "env": [{"name": "DATASET", "value": "training"}]}
+    ]
+}
+```
+
+The `prepare` container keeps its image, command, and `REGION`. It also gets
+`DATASET=training`. A later override for `DATASET` replaces the entire environment
+entry, so switching from `value` to `valueFrom` removes the old value.
+
+You can nest inline `properties` and `items` at multiple levels. Objects on the
+path to a policy merge recursively by default. An explicit `replace` discards
+the previous subtree. At each array boundary, use `merge_by_key` and explicitly
+enable `deep_merge` on `items` to preserve fields across matching entries.
+Policy lookup does not follow `$ref` or evaluate `oneOf`, `anyOf`, or `allOf`.
+
+### Keep a shared volume and add a dataset
+
+This example creates a template for a new Kubernetes work pool. To customize an
+existing pool, start with its current template to preserve other settings.
+
+{/* pmd-metadata: notest */}
+```python
+import json
+from pathlib import Path
+
+from prefect_kubernetes.worker import KubernetesWorker
+
+template = KubernetesWorker.get_default_base_job_template()
+properties = template["variables"]["properties"]
+properties["volumes"] = {
+    "type": "array",
+    "items": {"type": "object"},
+    "default": [
+        {"name": "shared", "persistentVolumeClaim": {"claimName": "shared-pvc"}}
+    ],
+    "x-prefect-merge": {"strategy": "merge_by_key", "key": "name"},
+}
+properties["volume_mounts"] = {
+    "type": "array",
+    "items": {"type": "object"},
+    "default": [{"name": "shared", "mountPath": "/shared"}],
+    "x-prefect-merge": {"strategy": "merge_by_key", "key": "mountPath"},
+}
+pod = template["job_configuration"]["job_manifest"]["spec"]["template"]["spec"]
+pod["volumes"] = "{{ volumes }}"
+pod["containers"][0]["volumeMounts"] = "{{ volume_mounts }}"
+Path("template.json").write_text(json.dumps(template, indent=2))
+```
+
+Create the pool with the generated template. Both PVCs must exist in the namespace
+where the worker creates the job.
+
+```bash
+prefect work-pool create training --type kubernetes --base-job-template template.json
+```
+
+Pass these `job_variables` to `flow.deploy` with `work_pool_name="training"`.
+
+```python
+job_variables = {
+    "volumes": [
+        {"name": "dataset", "persistentVolumeClaim": {"claimName": "dataset-pvc"}}
+    ],
+    "volume_mounts": [{"name": "dataset", "mountPath": "/data"}],
+}
+```
+
+The flow container mounts both `shared-pvc` at `/shared` and `dataset-pvc` at `/data`.
+Keep volume names and mount references consistent when replacing or clearing either list.
+
+<Note>
+Upgrade the worker and self-hosted Prefect server before enabling these policies.
+Older workers ignore the extension. Policies apply to variable values before template
+rendering, so static fields in the manifest stay unchanged.
+</Note>
+
 ## Combining Multiple Configurations
 
 <Note>

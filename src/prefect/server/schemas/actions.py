@@ -56,6 +56,7 @@ from prefect.types.names import (
     BlockTypeSlug,
     VariableName,
 )
+from prefect.utilities._job_variables import validate_merge_policies
 from prefect.utilities.names import generate_slug
 from prefect.utilities.templating import find_placeholders
 
@@ -925,7 +926,9 @@ def validate_base_job_template(v: dict[str, Any]) -> dict[str, Any]:
         found_variables = find_placeholders(json.dumps(template))
         template_variables.update({placeholder.name for placeholder in found_variables})
 
-    provided_variables = set(variables_schema.get("properties", {}).keys())
+    properties = variables_schema.get("properties", {})
+    validate_merge_policies(properties)
+    provided_variables = set(properties)
     if not template_variables.issubset(provided_variables):
         missing_variables = template_variables - provided_variables
         raise ValueError(

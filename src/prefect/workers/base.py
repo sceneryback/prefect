@@ -86,8 +86,12 @@ from prefect.states import (
 )
 from prefect.tasks import Task
 from prefect.types import KeyValueLabels
+from prefect.utilities._job_variables import (
+    expand_job_variables,
+    merge_job_variables,
+    merge_properties,
+)
 from prefect.utilities.annotations import NotSet
-from prefect.utilities.collections import deep_merge, set_in_dict
 from prefect.utilities.dispatch import get_registry_for_type, register_base_type
 from prefect.utilities.engine import propose_state
 from prefect.utilities.processutils import command_to_string
@@ -223,13 +227,13 @@ class BaseJobConfiguration(BaseModel):
             base_job_template["job_configuration"]
         )
         variables_schema = base_job_template["variables"]
-        variables = cls._get_base_config_defaults(
-            variables_schema.get("properties", {})
-        )
+        properties = variables_schema.get("properties", {})
+        variables = cls._get_base_config_defaults(properties)
+        legacy_env = "env" not in merge_properties(properties)
 
         # merge variable defaults for `env` into base config before they're replaced by
         # deployment overrides
-        if variables.get("env"):
+        if legacy_env and variables.get("env"):
             if isinstance(base_config.get("env"), dict):
                 # Merge: preserve env vars from job_configuration
                 base_config["env"] = base_config["env"] | variables.get("env")
@@ -237,32 +241,15 @@ class BaseJobConfiguration(BaseModel):
                 # Replace template with defaults
                 base_config["env"] = variables.get("env")
 
-        # Transform dot-delimited keys (e.g., "env.FOO") to nested structure
-        # Process dot-delimited keys first, then merge non-dot keys on top
-        # so that nested format takes precedence over dot-delimited format
-        transformed_values: dict[str, Any] = {}
-        for key, value in values.items():
-            if "." in key:
-                set_in_dict(transformed_values, key, value)
-
-        for key, value in values.items():
-            if "." not in key:
-                if (
-                    key in transformed_values
-                    and isinstance(transformed_values[key], dict)
-                    and isinstance(value, dict)
-                ):
-                    # Deep merge: nested format values take precedence
-                    transformed_values[key] = deep_merge(transformed_values[key], value)
-                else:
-                    # Non-dot key overwrites any dot-delimited value
-                    transformed_values[key] = value
-
-        variables.update(transformed_values)
+        variables = merge_job_variables(
+            properties, variables, expand_job_variables(values)
+        )
 
         # deep merge `env`
-        if isinstance(base_config.get("env"), dict) and (
-            deployment_env := variables.get("env")
+        if (
+            legacy_env
+            and isinstance(base_config.get("env"), dict)
+            and (deployment_env := variables.get("env"))
         ):
             base_config["env"] = base_config.get("env") | deployment_env
 
@@ -300,15 +287,31 @@ class BaseJobConfiguration(BaseModel):
 
         deployment_vars = getattr(deployment, "job_variables", {}) or {}
         flow_run_vars = flow_run.job_variables or {}
-        job_variables = {**deployment_vars}
+        template = work_pool.base_job_template
+        properties = template["variables"].get("properties", {})
+        policies = merge_properties(properties)
 
-        # merge environment variables carefully, otherwise full override
-        if isinstance(job_variables.get("env"), dict):
-            job_variables["env"].update(flow_run_vars.pop("env", {}))
-        job_variables.update(flow_run_vars)
+        if "env" not in policies and isinstance(deployment_vars.get("env"), dict):
+            flow_run_vars = {
+                **flow_run_vars,
+                "env": {**deployment_vars["env"], **flow_run_vars.get("env", {})},
+            }
+
+        # Fold all three layers in order. Passing these defaults through a second
+        # time would duplicate appended items and undo deployment-level resets.
+        job_variables = merge_job_variables(
+            policies,
+            cls._get_base_config_defaults(policies),
+            deployment_vars,
+            flow_run_vars,
+        )
+        if policies:
+            template = copy.deepcopy(template)
+            for name in policies:
+                template["variables"]["properties"][name].pop("default", None)
 
         configuration = await cls.from_template_and_values(
-            base_job_template=work_pool.base_job_template,
+            base_job_template=template,
             values=job_variables,
             client=client,
         )

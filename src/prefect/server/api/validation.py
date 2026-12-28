@@ -7,8 +7,8 @@ template.
 Note some important details:
 
 1. The order of applying job variables is: work pool's base job template, deployment, flow
-   run. This means that flow run job variables override deployment job variables, which
-   override work pool job variables.
+   run. Later layers replace earlier values unless the variable declares an
+   `x-prefect-merge` policy.
 
 2. The validation of job variables for work pools and deployments ignores required keys in
    because we don't know if the full set of overrides will include values for any required
@@ -49,6 +49,7 @@ from prefect.server import models, schemas
 from prefect.server.database.orm_models import Deployment as BaseDeployment
 from prefect.server.events.actions import RunDeployment
 from prefect.server.schemas.core import WorkPool
+from prefect.utilities._job_variables import merge_job_variables, merge_properties
 from prefect.utilities.schema_tools import ValidationError, is_valid_schema, validate
 
 if TYPE_CHECKING:
@@ -194,11 +195,14 @@ async def _validate_work_pool_job_variables(
     base_vars, invalid_defaults = await _get_base_config_defaults(
         session, base_job_template, ignore_invalid_defaults
     )
-    all_job_vars = {**base_vars}
-
-    for jvs in job_vars:
-        if isinstance(jvs, dict):
-            all_job_vars.update(jvs)
+    try:
+        all_job_vars = merge_job_variables(
+            variables_schema.get("properties", {}),
+            base_vars,
+            *(layer for layer in job_vars if isinstance(layer, dict)),
+        )
+    except (ValueError, TypeError) as exc:
+        raise ValidationError(str(exc)) from exc
 
     # If we are ignoring validation for default values and there were invalid defaults,
     # then we can't check for required fields because we won't have the default values
@@ -375,11 +379,18 @@ async def validate_job_variables_for_run_deployment_action(
         return
 
     work_pool = deployment.work_queue.work_pool
+    properties = work_pool.base_job_template.get("variables", {}).get("properties", {})
+    policies = merge_properties(properties)
 
     await _validate_work_pool_job_variables(
         session,
         work_pool.name,
         work_pool.base_job_template,
+        {
+            key: value
+            for key, value in (deployment.job_variables or {}).items()
+            if key.partition(".")[0] in policies
+        },
         run_action.job_variables or {},
         ignore_required=False,
         ignore_invalid_defaults=True,
